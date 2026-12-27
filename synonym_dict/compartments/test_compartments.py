@@ -1,6 +1,10 @@
 from synonym_dict.tests.test_synonym_dict import TestContainer
 from .compartment import Compartment, InvalidSubCompartment
 from .compartment_manager import CompartmentManager, NonSpecificCompartment, InconsistentLineage
+import copy
+import json
+import os
+import tempfile
 import unittest
 
 
@@ -29,6 +33,35 @@ class CompartmentContainer(object):
             j = d.serialize()
             self.assertEqual(j['name'], 'emissions to air')
             self.assertSetEqual(set(j.keys()), {'name', 'synonyms', 'parent'})
+
+        def test_serialize_top_level(self):
+            c = Compartment('emissions')
+            self.assertDictEqual(c.serialize(), {'name': 'emissions'})
+
+            c_syn = Compartment('emissions', 'emission', 'EM')
+            self.assertDictEqual(c_syn.serialize(), {
+                'name': 'emissions',
+                'synonyms': ['EM', 'emission']
+            })
+
+        def test_serialize_subcompartment(self):
+            c = Compartment('emissions')
+            d = Compartment('emissions to air', 'air', 'atmosphere', parent=c)
+            j = d.serialize()
+            self.assertEqual(j['name'], 'emissions to air')
+            self.assertEqual(j['parent'], 'emissions')
+            self.assertListEqual(j['synonyms'], ['air', 'atmosphere', 'emissions; emissions to air'])
+            self.assertNotIn('emissions to air', j['synonyms'])
+
+        def test_serialize_flattens_child(self):
+            c = Compartment('emissions')
+            d = Compartment('emissions to air', 'air', parent=c)
+            child = Compartment('to air', 'atmosphere', 'air')
+            d.add_child(child)
+            j = d.serialize()
+            self.assertEqual(j['name'], 'emissions to air')
+            self.assertEqual(j['parent'], 'emissions')
+            self.assertListEqual(j['synonyms'], ['air', 'atmosphere', 'emissions; emissions to air', 'to air'])
 
         def test_iter(self):
             c = Compartment('emissions')
@@ -318,6 +351,191 @@ class CompartmentContainer(object):
             self.assertEqual(e.name, 'emissions, water, subterranean')
             self.assertListEqual(r.as_list(), r_l)
             self.assertListEqual(e.as_list(), e_l)
+
+        def _build_sample_hierarchy(self):
+            cm = CompartmentManager()
+            e = cm.new_entry('emissions', 'emission')
+            air = cm.new_entry('emissions to air', 'air', parent=e)
+            cm.new_entry('emissions to urban air', 'urban air', parent=air)
+            cm.new_entry('emissions to rural air', 'rural air', 'high stacks', parent=air)
+            res = cm.new_entry('resources', 'resource')
+            cm.new_entry('in ground', 'from ground', parent=res)
+            return cm
+
+        def _assert_managers_equivalent(self, cm1, cm2):
+            self.assertEqual(len(cm2), len(cm1))
+            objs1 = list(cm1.objects)
+            objs2 = list(cm2.objects)
+            self.assertEqual(len(objs2), len(cm2))
+            self.assertListEqual([c.name for c in objs2], [c.name for c in objs1])
+            for c1 in objs1:
+                c2 = cm2[c1.name]
+                self.assertEqual(c2.name, c1.name)
+                self.assertEqual(None if c2.parent is None else c2.parent.name,
+                                 None if c1.parent is None else c1.parent.name)
+                self.assertSetEqual({s.name for s in c2.subcompartments},
+                                    {s.name for s in c1.subcompartments})
+                self.assertListEqual([s.name for s in c2.seq], [s.name for s in c1.seq])
+                self.assertListEqual(c2.as_list(), c1.as_list())
+                for term in c1.terms:
+                    self.assertIs(cm2[term], c2)
+                    self.assertIs(cm2[term.upper()], c2)
+
+        def test_serialize_deserialize_roundtrip(self):
+            cm1 = self._build_sample_hierarchy()
+            data = cm1.serialize()
+            cm2 = CompartmentManager()
+            cm2.load_dict(data)
+            self._assert_managers_equivalent(cm1, cm2)
+            self.assertEqual(cm2.serialize(), data)
+            for c1 in cm1.objects:
+                self.assertSetEqual(set(cm2.synonyms(c1.name)), set(cm1.synonyms(c1)))
+            self.assertIs(cm2[('emissions', 'emissions to air', 'emissions to urban air')],
+                          cm2['urban air'])
+            self.assertIs(cm2[('emissions', 'air', 'high stacks')],
+                          cm2['emissions to rural air'])
+            self.assertIs(cm2[('RESOURCES', 'FROM GROUND')], cm2['in ground'])
+
+        def test_load_dict_out_of_order(self):
+            cm1 = self._build_sample_hierarchy()
+            data = cm1.serialize()
+            scrambled = {'Compartments': list(reversed(data['Compartments']))}
+            cm2 = CompartmentManager()
+            cm2.load_dict(scrambled)
+            self._assert_managers_equivalent(cm1, cm2)
+            self.assertEqual(cm2.serialize(), data)
+
+        def test_load_dict_parent_by_synonym(self):
+            data = {
+                'Compartments': [
+                    {'name': 'urban', 'parent': 'to air'},
+                    {'name': 'air', 'synonyms': ['to air', 'atmosphere'], 'parent': 'EMISSION'},
+                    {'name': 'Emissions', 'synonyms': ['emission']}
+                ]
+            }
+            self.cm.load_dict(data)
+            self.assertIs(self.cm['air'].parent, self.cm['Emissions'])
+            self.assertIs(self.cm['urban'].parent, self.cm['air'])
+            self.assertListEqual(self.cm['urban'].as_list(), ['Emissions', 'air', 'urban'])
+            self.assertIs(self.cm[('emission', 'atmosphere', 'urban')], self.cm['urban'])
+
+        def test_load_dict_cyclic_parent(self):
+            with self.assertRaises(KeyError):
+                self.cm.load_dict({'Compartments': [
+                    {'name': 'A', 'parent': 'B'},
+                    {'name': 'B', 'parent': 'A'}
+                ]})
+            with self.assertRaises(KeyError):
+                self.cm.load_dict({'Compartments': [
+                    {'name': 'self_ref', 'parent': 'self_ref'}
+                ]})
+
+        def test_load_dict_deep_reversed_hierarchy(self):
+            depth = 55
+            entries = [{'name': 'level_%d' % i, 'parent': 'level_%d' % (i - 1)}
+                       for i in range(depth, 1, -1)]
+            entries.append({'name': 'level_1'})
+            self.cm.load_dict({'Compartments': entries})
+            self.assertEqual(len(self.cm), depth)
+            self.assertEqual(len(self.cm['level_%d' % depth].seq), depth)
+
+        def test_load_dict_does_not_mutate_input(self):
+            cm1 = self._build_sample_hierarchy()
+            data = cm1.serialize()
+            snapshot = copy.deepcopy(data)
+
+            cm2 = CompartmentManager()
+            cm2.load_dict(data)
+            self.assertEqual(data, snapshot)
+
+            cm3 = CompartmentManager()
+            cm3.load_dict(data)
+            self.assertEqual(data, snapshot)
+            self._assert_managers_equivalent(cm1, cm2)
+            self._assert_managers_equivalent(cm1, cm3)
+
+        def test_save_and_load_file_roundtrip(self):
+            cm1 = self._build_sample_hierarchy()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                fn = os.path.join(tmpdir, 'compartments.json')
+                cm1.save(fn)
+                with open(fn, 'r') as fp:
+                    raw = json.load(fp)
+                self.assertEqual(raw, cm1.serialize())
+
+                cm2 = CompartmentManager(source_file=fn)
+                self._assert_managers_equivalent(cm1, cm2)
+                self.assertEqual(cm2.serialize(), cm1.serialize())
+
+                cm2.add_compartments(['emissions', 'emissions to air', 'indoor air'])
+                cm2.save()
+
+                cm3 = CompartmentManager()
+                cm3.load(fn)
+                self._assert_managers_equivalent(cm2, cm3)
+                self.assertIs(cm3[('emissions', 'emissions to air', 'indoor air')], cm3['indoor air'])
+
+        def test_serialize_deserialize_rename_and_nonspecific(self):
+            cm1 = CompartmentManager()
+            r_l = ['elementary flows', 'resources', 'water', 'subterranean']
+            e_l = ['elementary flows', 'emissions', 'water', 'subterranean']
+            cm1.add_compartments(['elementary flows', 'resources', 'water', 'unspecified'])
+            cm1.add_compartments(['elementary flows', 'emissions', 'water', 'unspecified'], conflict='rename')
+            cm1.add_compartments(r_l)
+            cm1.add_compartments(e_l, conflict='rename')
+            cm1.add_compartments(['household items', 'furniture'])
+            cm1.add_compartments(['furniture', 'unspecified', 'droll'])
+
+            data = cm1.serialize()
+            snapshot = copy.deepcopy(data)
+
+            cm2 = CompartmentManager()
+            cm2.load_dict(data)
+            self.assertEqual(data, snapshot)
+            self._assert_managers_equivalent(cm1, cm2)
+            self.assertEqual(cm2.serialize(), snapshot)
+
+            self.assertEqual(cm2[tuple(r_l)].name, 'subterranean')
+            self.assertEqual(cm2[tuple(e_l)].name, 'emissions, water, subterranean')
+            self.assertListEqual(cm2[tuple(r_l)].as_list(), r_l)
+            self.assertListEqual(cm2[tuple(e_l)].as_list(), e_l)
+            self.assertIs(cm2['water, unspecified'], cm2['water'])
+            self.assertIs(cm2[('elementary flows', 'resources', 'water', 'unspecified')],
+                          cm2['water'])
+            self.assertIs(cm2['emissions, water, unspecified'], cm2['emissions, water'])
+            self.assertIs(cm2[('elementary flows', 'emissions', 'water', 'unspecified')],
+                          cm2['emissions, water'])
+            self.assertIs(cm2['furniture, unspecified'], cm2['furniture'])
+            self.assertIs(cm2[('furniture', 'unspecified', 'droll')], cm2['droll'])
+
+        def test_failed_and_pruned_new_entry_does_not_leak_subcompartments(self):
+            e = self.cm.new_entry('emissions')
+            self.cm.new_entry('resources')
+            w = self.cm.new_entry('water', parent=e)
+            with self.assertRaises(InconsistentLineage):
+                self.cm.load_dict({'Compartments': [
+                    {'name': 'water', 'parent': 'resources'}
+                ]})
+            self.assertEqual(len(self.cm), 3)
+            self.assertEqual(len(list(self.cm.objects)), 3)
+            self.assertListEqual(list(self.cm['resources'].subcompartments), [])
+
+            # Fully pruned duplicate under the same parent (with or without create_child)
+            # must not leave an unregistered ghost node in parent.subcompartments
+            pruned = self.cm.new_entry('water', parent=e, prune=True)
+            self.assertIs(pruned, w)
+            self.assertEqual(len(list(e.subcompartments)), 1)
+
+            pruned_child = self.cm.new_entry('water', parent=e, prune=True, create_child=True)
+            self.assertIs(pruned_child, w)
+            self.assertEqual(len(list(e.subcompartments)), 1)
+            self.assertEqual(len(self.cm), 3)
+            self.assertEqual(len(list(self.cm.objects)), 3)
+
+            # Serialized state must reload cleanly
+            cm2 = CompartmentManager()
+            cm2.load_dict(self.cm.serialize())
+            self._assert_managers_equivalent(self.cm, cm2)
 
 
 class CompartmentTest(CompartmentContainer.CompartmentTest):
