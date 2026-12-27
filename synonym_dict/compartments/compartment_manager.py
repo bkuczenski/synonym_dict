@@ -35,26 +35,25 @@ class CompartmentManager(SynonymDict):
     def _add_from_dict(self, j):
         """
         JSON dict has mandatory 'name', optional 'parent', and 'synonyms'
-        We POP from it because it only gets processed once
         :param j:
         :return:
         """
-        name = j.pop('name')
-        syns = j.pop('synonyms', [])
-        parent = j.pop('parent', None)
-        self.new_entry(name, *syns, parent=parent, **j)
+        d = dict(j)
+        name = d.pop('name')
+        syns = d.pop('synonyms', [])
+        parent = d.pop('parent', None)
+        self.new_entry(name, *syns, parent=parent, **d)
 
     def load_dict(self, j):
         """
-        Wow, this is a ticking bomb
-        assumes any named parent will eventually be found- and if not, it will simply loop forever
+        Load compartments in dependency order so parents are created before subcompartments.
+        Raises KeyError if any entries reference missing or cyclic parents.
         :param j:
         :return:
         """
-        comps = j[self._entry_group]
-        subs = []
-        _escape_count = 50
+        comps = list(j[self._entry_group])
         while len(comps) > 0:
+            subs = []
             for obj in comps:
                 parent = obj.get('parent', None)
                 if parent:
@@ -64,11 +63,9 @@ class CompartmentManager(SynonymDict):
                         subs.append(obj)
                         continue
                 self._add_from_dict(obj)
+            if len(subs) == len(comps):
+                raise KeyError('missing parents %s' % subs)
             comps = subs
-            subs = []
-            _escape_count -= 1
-            if _escape_count == 0:
-                raise KeyError('missing parents %s' % comps)
 
     def _list_entries(self):
         return [c for c in self.objects]
@@ -106,7 +103,19 @@ class CompartmentManager(SynonymDict):
             out = pn = parent
 
         else:
-            out = super(CompartmentManager, self).new_entry(*args, parent=parent, **kwargs)
+            merge = kwargs.pop('merge', True)
+            create_child = kwargs.pop('create_child', False)
+            prune = kwargs.pop('prune', False)
+            ent = self._syn_type(*args, parent=parent, **kwargs)
+            if prune:
+                merge = False
+            try:
+                out = self.add_or_update_entry(ent, merge=merge, create_child=create_child, prune=prune)
+            except Exception:
+                ent.parent = None
+                raise
+            if out is not ent:
+                ent.parent = None
             if parent is None:
                 pn = out
             else:
